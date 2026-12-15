@@ -311,6 +311,13 @@ nni_mqtt_msg_get_puback_packet_id(nni_msg *msg)
 	return proto_data->var_header.puback.packet_id;
 }
 
+reason_code
+nni_mqtt_msg_get_puback_reason_code(nni_msg *msg)
+{
+	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
+	return proto_data->var_header.puback.code;
+}
+
 property *
 nni_mqtt_msg_get_puback_property(nni_msg *msg)
 {
@@ -386,6 +393,13 @@ nni_mqtt_msg_get_pubcomp_packet_id(nni_msg *msg)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
 	return proto_data->var_header.pubcomp.packet_id;
+}
+
+reason_code
+nni_mqtt_msg_get_pubcomp_reason_code(nni_msg *msg)
+{
+	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
+	return proto_data->var_header.pubcomp.code;
 }
 
 void

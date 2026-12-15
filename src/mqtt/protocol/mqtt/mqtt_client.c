@@ -974,6 +974,7 @@ mqtt_recv_cb(void *arg)
 	packet_type_t packet_type = nni_mqtt_msg_get_packet_type(msg);
 	int32_t       packet_id;
 	uint8_t       qos;
+	int           ack_result = 0;
 
 	// schedule another receive
 	nni_pipe_recv(p->pipe, &p->recv_aio);
@@ -999,6 +1000,14 @@ mqtt_recv_cb(void *arg)
 		// FALLTHROUGH
 	case NNG_MQTT_UNSUBACK:
 		// we have received a UNSUBACK, successful unsubscription
+		if (s->mqtt_ver == MQTT_PROTOCOL_VERSION_v5 &&
+		    ((packet_type == NNG_MQTT_PUBACK &&
+		         nni_mqtt_msg_get_puback_reason_code(msg) != SUCCESS) ||
+		        (packet_type == NNG_MQTT_PUBCOMP &&
+		            nni_mqtt_msg_get_pubcomp_reason_code(msg) !=
+		                SUCCESS))) {
+			ack_result = NNG_EPROTO;
+		}
 		packet_id  = nni_mqtt_msg_get_packet_id(msg);
 		p->rid ++;
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
@@ -1127,7 +1136,7 @@ mqtt_recv_cb(void *arg)
 
 	nni_mtx_unlock(&s->mtx);
 	if (user_aio) {
-		nni_aio_finish(user_aio, 0, 0);
+		nni_aio_finish(user_aio, ack_result, 0);
 	}
 
 	return;

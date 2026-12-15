@@ -416,6 +416,7 @@ NNG_DECL uint8_t *nni_mqtt_msg_get_publish_payload(nni_msg *, uint32_t *);
 // mqtt puback
 NNG_DECL uint16_t nni_mqtt_msg_get_puback_packet_id(nni_msg *);
 NNG_DECL void     nni_mqtt_msg_set_puback_packet_id(nni_msg *, uint16_t);
+NNG_DECL reason_code nni_mqtt_msg_get_puback_reason_code(nni_msg *);
 NNG_DECL property *nni_mqtt_msg_get_puback_property(nni_msg *);
 NNG_DECL void      nni_mqtt_msg_set_puback_property(nni_msg *, property *);
 
@@ -434,6 +435,7 @@ NNG_DECL void      nni_mqtt_msg_set_pubrel_property(nni_msg *, property *);
 // mqtt pubcomp
 NNG_DECL uint16_t nni_mqtt_msg_get_pubcomp_packet_id(nni_msg *);
 NNG_DECL void     nni_mqtt_msg_set_pubcomp_packet_id(nni_msg *, uint16_t);
+NNG_DECL reason_code nni_mqtt_msg_get_pubcomp_reason_code(nni_msg *);
 NNG_DECL property *nni_mqtt_msg_get_pubcomp_property(nni_msg *);
 NNG_DECL void      nni_mqtt_msg_set_pubcomp_property(nni_msg *, property *);
 
