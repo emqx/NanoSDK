@@ -1000,13 +1000,21 @@ mqtt_recv_cb(void *arg)
 		// FALLTHROUGH
 	case NNG_MQTT_UNSUBACK:
 		// we have received a UNSUBACK, successful unsubscription
-		if (s->mqtt_ver == MQTT_PROTOCOL_VERSION_v5 &&
-		    ((packet_type == NNG_MQTT_PUBACK &&
-		         nni_mqtt_msg_get_puback_reason_code(msg) != SUCCESS) ||
-		        (packet_type == NNG_MQTT_PUBCOMP &&
-		            nni_mqtt_msg_get_pubcomp_reason_code(msg) !=
-		                SUCCESS))) {
-			ack_result = NNG_EPROTO;
+		if (s->mqtt_ver == MQTT_PROTOCOL_VERSION_v5) {
+			reason_code code = SUCCESS;
+
+			if (packet_type == NNG_MQTT_PUBACK) {
+				code =
+				    nni_mqtt_msg_get_puback_reason_code(msg);
+			} else if (packet_type == NNG_MQTT_PUBCOMP) {
+				code =
+				    nni_mqtt_msg_get_pubcomp_reason_code(msg);
+			}
+			// MQTT v5 reason codes below 0x80 are successes, including
+			// NO_MATCHING_SUBSCRIBERS.
+			if (code >= UNSPECIFIED_ERROR) {
+				ack_result = NNG_EPROTO;
+			}
 		}
 		packet_id  = nni_mqtt_msg_get_packet_id(msg);
 		p->rid ++;
