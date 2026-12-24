@@ -325,9 +325,9 @@ typedef int MQTTPersistence_afterRead(
  */
 #define MQTTASYNC_SSL_NOT_SUPPORTED -13
 /**
- * Return code: protocol prefix in serverURI should be tcp://, ssl://, ws:// or
- * wss:// The TLS enabled prefixes (ssl, wss) are only valid if the TLS version
- * of the library is linked with.
+ * Unsupported protocol prefix in serverURI. NanoSDK accepts mqtt-tcp://,
+ * tls+mqtt-tcp:// with TLS enabled, and mqtt-uds:// on POSIX builds with
+ * MQTT TCP and IPC support.
  */
 #define MQTTASYNC_BAD_PROTOCOL -14
 /**

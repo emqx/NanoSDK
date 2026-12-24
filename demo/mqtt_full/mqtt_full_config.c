@@ -321,6 +321,9 @@ detect_transport(const char *url)
 	if (starts_with(url, "mqtt-quic://")) {
 		return (TRANSPORT_MQTT_QUIC);
 	}
+	if (starts_with(url, "mqtt-uds://")) {
+		return (TRANSPORT_MQTT_UDS);
+	}
 	return (TRANSPORT_INVALID);
 }
 
@@ -448,6 +451,7 @@ usage(const char *prog)
 	fprintf(stderr, "                                   mqtt-tcp://...\n");
 	fprintf(stderr, "                                   tls+mqtt-tcp://...\n");
 	fprintf(stderr, "                                   mqtt-quic://...\n");
+	fprintf(stderr, "                                   mqtt-uds:///path/to/mqtt.sock\n");
 	fprintf(stderr, "  -V, --version <4|5>              MQTT version (default: 4)\n");
 	fprintf(stderr, "      --client-id <id>             MQTT client id\n");
 	fprintf(stderr, "      --username <name>            MQTT username\n");
@@ -492,6 +496,7 @@ usage(const char *prog)
 	fprintf(stderr, "  -c, --count <N>                  Publish count\n");
 	fprintf(stderr, "\nExamples:\n");
 	fprintf(stderr, "  %s conn -u mqtt-tcp://127.0.0.1:1883 -V 4\n", prog);
+	fprintf(stderr, "  %s conn -u mqtt-uds:///tmp/nanomq/mqtt.sock -V 5\n", prog);
 	fprintf(stderr, "  %s sub  -u mqtt-tcp://127.0.0.1:1883 -t topic1 -t topic2 -q 1\n", prog);
 	fprintf(stderr, "  %s pub  -u mqtt-quic://127.0.0.1:14567 -t topic1 -m hello -V 5\n", prog);
 }
@@ -727,7 +732,7 @@ validate_config(app_config *cfg)
 	cfg->transport = detect_transport(cfg->url);
 	if (cfg->transport == TRANSPORT_INVALID) {
 		fprintf(stderr,
-		    "unsupported url scheme, use mqtt-tcp://, tls+mqtt-tcp:// or mqtt-quic://\n");
+		    "unsupported url scheme, use mqtt-tcp://, tls+mqtt-tcp://, mqtt-quic:// or mqtt-uds://\n");
 		return (NNG_EADDRINVAL);
 	}
 

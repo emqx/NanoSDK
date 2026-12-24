@@ -21,6 +21,7 @@ Supported URL schemes:
 - `mqtt-tcp://...`
 - `tls+mqtt-tcp://...`
 - `mqtt-quic://...`
+- `mqtt-uds:///path/to/mqtt.sock` (Unix domain socket on POSIX)
 
 Feature availability depends on how `nng` is compiled and linked.
 
@@ -107,6 +108,8 @@ cmake -S . -B build-mqtt-min -G Ninja \
 cmake --build build-mqtt-min -j
 cmake --install build-mqtt-min --strip
 ```
+
+For Unix domain sockets, change the minimal build to `-DNNG_TRANSPORT_IPC=ON` and keep `NNG_TRANSPORT_MQTT_TCP` enabled.
 
 If you still need MQTT over TLS in a size-limited build, set:
 - `-DNNG_ENABLE_TLS=ON`
@@ -303,7 +306,7 @@ mqtt_client <conn|sub|pub> [options]
 
 Validation rules:
 - URL is required.
-- URL scheme must be one of: `mqtt-tcp://`, `tls+mqtt-tcp://`, `mqtt-quic://`.
+- Supported schemes include `mqtt-tcp://`, `tls+mqtt-tcp://`, `mqtt-quic://` and `mqtt-uds://`.
 - `--cert` and `--key` must be set together.
 - TLS options require a `tls+mqtt-tcp://` URL.
 - QUIC TLS options require a `mqtt-quic://` URL.
@@ -379,7 +382,7 @@ Set a helper variable first:
 CLIENT=./build_install/mqtt_client
 ```
 
-### 8.1 TCP: connect / subscribe / publish
+### 8.1 Connect, subscribe and publish over TCP or a Unix domain socket
 
 ```bash
 $CLIENT conn -u mqtt-tcp://127.0.0.1:1883 -V 4
@@ -387,6 +390,15 @@ $CLIENT conn -u mqtt-tcp://127.0.0.1:1883 -V 4
 $CLIENT sub -u mqtt-tcp://127.0.0.1:1883 -t topic/a -t topic/b -q 1
 
 $CLIENT pub -u mqtt-tcp://127.0.0.1:1883 -t topic/a -q 1 -m hello
+```
+
+To connect to a local NanoMQ broker, append its `listeners.uds.uds_url` socket path to `mqtt-uds://`. Use an absolute path when possible. Relative paths resolve from the client's working directory. UDS carries plain MQTT without TLS.
+
+Start the subscriber first, then publish from another terminal.
+
+```bash
+$CLIENT sub -u mqtt-uds:///tmp/nanomq/mqtt.sock -V 5 -t topic/a -c 1
+$CLIENT pub -u mqtt-uds:///tmp/nanomq/mqtt.sock -V 5 -t topic/a -m hello
 ```
 
 ### 8.2 TLS/TCP with server name and verify mode

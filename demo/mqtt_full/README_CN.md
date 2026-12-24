@@ -21,6 +21,7 @@
 - `mqtt-tcp://...`
 - `tls+mqtt-tcp://...`
 - `mqtt-quic://...`
+- `mqtt-uds:///path/to/mqtt.sock`（POSIX 平台的 Unix 域套接字）
 
 最终可用能力取决于 `nng` 的编译配置与链接能力。
 
@@ -108,6 +109,8 @@ cmake -S . -B build-mqtt-min -G Ninja \
 cmake --build build-mqtt-min -j
 cmake --install build-mqtt-min --strip
 ```
+
+在精简构建中使用 Unix 域套接字时，将上述开关改为 `-DNNG_TRANSPORT_IPC=ON`，并保持 `NNG_TRANSPORT_MQTT_TCP` 开启。
 
 如果你在精简档位仍需要 MQTT over TLS，请设置：
 - `-DNNG_ENABLE_TLS=ON`
@@ -304,7 +307,7 @@ mqtt_client <conn|sub|pub> [options]
 
 校验规则：
 - URL 必填。
-- URL scheme 仅支持：`mqtt-tcp://`、`tls+mqtt-tcp://`、`mqtt-quic://`。
+- 支持 `mqtt-tcp://`、`tls+mqtt-tcp://`、`mqtt-quic://` 和 `mqtt-uds://` 等 URL 前缀。
 - `--cert` 与 `--key` 必须成对出现。
 - TLS 参数仅可用于 `tls+mqtt-tcp://`。
 - QUIC TLS 参数仅可用于 `mqtt-quic://`。
@@ -380,7 +383,7 @@ flowchart TD
 CLIENT=./build_install/mqtt_client
 ```
 
-### 8.1 TCP：连接 / 订阅 / 发布
+### 8.1 通过 TCP 或 Unix 域套接字连接、订阅和发布
 
 ```bash
 $CLIENT conn -u mqtt-tcp://127.0.0.1:1883 -V 4
@@ -388,6 +391,15 @@ $CLIENT conn -u mqtt-tcp://127.0.0.1:1883 -V 4
 $CLIENT sub -u mqtt-tcp://127.0.0.1:1883 -t topic/a -t topic/b -q 1
 
 $CLIENT pub -u mqtt-tcp://127.0.0.1:1883 -t topic/a -q 1 -m hello
+```
+
+连接本机 NanoMQ 时，在 `mqtt-uds://` 后填写 `listeners.uds.uds_url` 对应的套接字路径。建议使用绝对路径。相对路径按客户端的工作目录解析。UDS 直接传输 MQTT 报文，不启用 TLS。
+
+先启动订阅端，再在另一个终端发布消息。
+
+```bash
+$CLIENT sub -u mqtt-uds:///tmp/nanomq/mqtt.sock -V 5 -t topic/a -c 1
+$CLIENT pub -u mqtt-uds:///tmp/nanomq/mqtt.sock -V 5 -t topic/a -m hello
 ```
 
 ### 8.2 TLS/TCP：server-name 与校验模式

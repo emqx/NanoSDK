@@ -1030,9 +1030,9 @@ nng_mqtt_client_alloc(nng_socket sock, nng_mqtt_send_cb send_cb, nng_mqtt_recv_c
  */
 void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 {
-	nni_aio_close(client->send_aio);
-	nni_aio_close(client->sub_aio);
 	if (client) {
+		nni_aio_close(client->send_aio);
+		nni_aio_close(client->sub_aio);
 		if (is_async) {
 			nni_aio_close(client->recv_aio);
 			nni_aio_stop(client->send_aio);

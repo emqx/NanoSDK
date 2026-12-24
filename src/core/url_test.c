@@ -443,6 +443,28 @@ test_url_decode(void)
 	NUTS_TRUE(len == (size_t) -1);
 }
 
+static void
+test_url_mqtt_uds(void)
+{
+	// A socket filename is literal, including URI delimiters and escapes.
+	const char *raw = "mqtt-uds:///tmp/NanoMQ%20?#.sock";
+	nng_url    *url;
+	char       *out;
+
+	NUTS_PASS(nng_url_parse(&url, raw));
+	NUTS_MATCH(url->u_scheme, "mqtt-uds");
+	NUTS_MATCH(url->u_path, "/tmp/NanoMQ%20?#.sock");
+	NUTS_NULL(url->u_host);
+	NUTS_NULL(url->u_hostname);
+	NUTS_NULL(url->u_port);
+	NUTS_NULL(url->u_query);
+	NUTS_NULL(url->u_fragment);
+	NUTS_PASS(nni_url_asprintf(&out, url));
+	NUTS_MATCH(out, raw);
+	nni_strfree(out);
+	nng_url_free(url);
+}
+
 NUTS_TESTS = {
 	{ "url host", test_url_host },
 	{ "url host port", test_url_host_port },
@@ -468,5 +490,6 @@ NUTS_TESTS = {
 	{ "url bad utf8", test_url_bad_utf8 },
 	{ "url good utf8", test_url_good_utf8 },
 	{ "url decode", test_url_decode },
+	{ "url MQTT Unix domain socket", test_url_mqtt_uds },
 	{ NULL, NULL },
 };

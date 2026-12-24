@@ -52,6 +52,7 @@ open_socket_for_transport(enum transport_kind t, uint8_t proto, nng_socket *sock
 {
 	switch (t) {
 	case TRANSPORT_MQTT_TCP:
+	case TRANSPORT_MQTT_UDS:
 	case TRANSPORT_MQTT_TLS_TCP:
 		return (proto == MQTT_PROTOCOL_VERSION_v5)
 		    ? nng_mqttv5_client_open(sock)
@@ -660,6 +661,11 @@ start_session(app_config *cfg, runtime_state *rt, nng_socket *sock, bool *sock_o
 	}
 
 	if ((rv = nng_dialer_create(&dialer, *sock, cfg->url)) != 0) {
+		if (rv == NNG_ENOTSUP && cfg->transport == TRANSPORT_MQTT_UDS) {
+			fprintf(stderr,
+			    "mqtt-uds requires a POSIX build with NNG_TRANSPORT_IPC "
+			    "and NNG_TRANSPORT_MQTT_TCP enabled.\n");
+		}
 		nng_msg_free(connmsg);
 		return (rv);
 	}

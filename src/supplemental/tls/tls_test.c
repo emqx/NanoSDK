@@ -65,12 +65,20 @@ test_tls_conn_refused(void)
 	nng_stream_dialer_free(dialer);
 }
 
-void
-test_tls_large_message(void)
+static void
+close_tls_streams(void *arg)
+{
+	nng_stream **streams = arg;
+	nng_stream_close(streams[0]);
+	nng_stream_close(streams[1]);
+}
+
+static void
+check_tls_large_message(bool client_first)
 {
 	nng_stream_listener *l;
 	nng_stream_dialer *  d;
-	nng_aio *            aio1, *aio2;
+	nng_aio *            aio1, *aio2, *timer;
 	nng_stream *         s1;
 	nng_stream *         s2;
 	nng_tls_config *     c1;
@@ -78,9 +86,10 @@ test_tls_large_message(void)
 	char                 addr[32];
 	uint8_t *            buf1;
 	uint8_t *            buf2;
-	size_t               size = 450001;
+	size_t               size = client_first ? 32 * 1024 : 450001;
 	void *               t1;
 	void *               t2;
+	int                  recv_rv;
 	int                  port;
 
 	NUTS_ENABLE_LOG(NNG_LOG_DEBUG);
@@ -129,12 +138,23 @@ test_tls_large_message(void)
 	NUTS_TRUE((s1 = nng_aio_get_output(aio1, 0)) != NULL);
 	NUTS_TRUE((s2 = nng_aio_get_output(aio2, 0)) != NULL);
 
-	t1 = nuts_stream_send_start(s1, buf1, size);
-	t2 = nuts_stream_recv_start(s2, buf2, size);
+	// A stalled TLS engine may have no pending TCP I/O to cancel.
+	// Close both ends after the transfer or when the deadline expires.
+	nng_stream *streams[] = { s1, s2 };
+	NUTS_ASSERT(nng_aio_alloc(&timer, close_tls_streams, streams) == 0);
+	nng_sleep_aio(5000, timer);
+
+	t1 = nuts_stream_send_start(client_first ? s2 : s1, buf1, size);
+	t2 = nuts_stream_recv_start(client_first ? s1 : s2, buf2, size);
 
 	NUTS_PASS(nuts_stream_wait(t1));
-	NUTS_PASS(nuts_stream_wait(t2));
-	NUTS_TRUE(memcmp(buf1, buf2, size) == 0);
+	recv_rv = nuts_stream_wait(t2);
+	nng_aio_stop(timer);
+	nng_aio_free(timer);
+	NUTS_PASS(recv_rv);
+	if (recv_rv == 0) {
+		NUTS_TRUE(memcmp(buf1, buf2, size) == 0);
+	}
 
 	nng_free(buf1, size);
 	nng_free(buf2, size);
@@ -146,6 +166,19 @@ test_tls_large_message(void)
 	nng_tls_config_free(c2);
 	nng_aio_free(aio1);
 	nng_aio_free(aio2);
+}
+
+void
+test_tls_large_message(void)
+{
+	check_tls_large_message(false);
+}
+
+void
+test_tls_large_client_message(void)
+{
+	// A client write must drive the handshake and span several TLS records.
+	check_tls_large_message(true);
 }
 
 void
@@ -476,6 +509,7 @@ TEST_LIST = {
 	{ "tls config version", test_tls_config_version },
 	{ "tls conn refused", test_tls_conn_refused },
 	{ "tls large message", test_tls_large_message },
+	{ "tls large client message", test_tls_large_client_message },
 	{ "tls garbled cert", test_tls_garbled_cert },
 	{ "tls psk", test_tls_psk },
 	{ "tls psk server identities", test_tls_psk_server_identities },

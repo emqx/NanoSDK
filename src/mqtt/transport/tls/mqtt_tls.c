@@ -393,8 +393,6 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 					nng_log_warn("SCRAM process warning", "No auth data property found in AUTH msg");
 					goto mqtt_error;
 				}
-				nng_log_debug("SCRAM debugger","auth:server_first_msg:%.*s\n",
-					data->p_value.str.length, (char *)data->p_value.str.buf);
 				char *client_final_msg = scram_handle_server_first_msg(
 					ep->scram_ctx, (char *)data->p_value.str.buf, data->p_value.str.length);
 				if (client_final_msg == NULL) {
@@ -403,7 +401,6 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 					nng_log_warn("SCRAM process warning","Error in handle scram server_first_msg");
 					goto mqtt_error;
 				}
-				nng_log_debug("SCRAM debugger","auth:client_final_msg:%s\n", client_final_msg);
 				// TODO 0x19 Re-authenticate
 				// Prepare authmsg with client_final_msg
 				nni_msg *authmsg;
@@ -497,8 +494,6 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 				data = property_get_value(ep->property, AUTHENTICATION_DATA);
 				if (data && data->p_value.str.buf && ep->scram_ctx) {
 					char *server_final_msg = (char *)data->p_value.str.buf;
-					nng_log_debug("SCRAM debugger","auth:server_final_msg:%.*s\n",
-						data->p_value.str.length, server_final_msg);
 					char *result = scram_handle_server_final_msg(
 						ep->scram_ctx, server_final_msg, data->p_value.str.length);
 					if (result == NULL) {
@@ -1193,7 +1188,6 @@ mqtts_tcptran_pipe_start(
 			property_append(prop, prop_auth_method);
 			property_append(prop, prop_auth_data);
 			nni_mqtt_msg_set_connect_property(connmsg, prop);
-			nng_log_debug("SCRAM debugger", "auth:client_first_msg:%s\n", client_first_msg);
 			//property_free(prop_auth_method);
 			//property_free(prop_auth_data);
 		}

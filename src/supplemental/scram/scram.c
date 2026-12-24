@@ -527,7 +527,6 @@ scram_handle_client_final_msg(void *arg, const char *msg, int len)
 	char authmsg[512];
 	sprintf(authmsg, "%s,%s,%s",
 	    ctx->client_first_msg_bare, ctx->server_first_msg, client_final_msg_without_proof);
-	nng_log_debug("check client_final", "handle client final authmsg: %s\n", authmsg);
 	// ClientSignature = hmac(Algorithm, StoredKey, AuthMessage),
 	char *client_sig = scram_hmac(ctx, ctx->stored_key, ctx->digestsz, authmsg);
 	// ClientKey = crypto:exor(ClientProof, ClientSignature)
@@ -663,7 +662,6 @@ scram_handle_server_final_msg(void *arg, const char *msg, int len)
 	    ctx->client_first_msg_bare,
 	    ctx->server_first_msg,
 	    ctx->client_final_msg_without_proof);
-	nng_log_debug("scram handle final msg", "handle server final authmsg: %s\n", authmsg);
 	/*
     case Verifier =:= hmac(Algorithm, ServerKey, AuthMessage) of
         true ->
@@ -673,7 +671,6 @@ scram_handle_server_final_msg(void *arg, const char *msg, int len)
     end;
 	*/
 	char *server_sig = scram_hmac(ctx, ctx->server_key, ctx->digestsz, authmsg);
-	nng_log_debug("scram handle final msg", "client: server_key %.*s\n", ctx->digestsz, ctx->server_key);
 	size_t ssb64sz = BASE64_ENCODE_OUT_SIZE(ctx->digestsz) + 1;
 	char ssb64[ssb64sz];
 	if (0 == base64_encode((const unsigned char *)server_sig, ctx->digestsz, ssb64)) {
