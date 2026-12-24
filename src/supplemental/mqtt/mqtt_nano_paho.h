@@ -120,6 +120,7 @@ typedef struct MQTTAsync_struct
 {
 	char* serverURI;
 	int ssl;
+	bool is_uds;
 	int websocket;
     int MQTTVersion; /**< the version of MQTT being used */
 	// Clients* c;

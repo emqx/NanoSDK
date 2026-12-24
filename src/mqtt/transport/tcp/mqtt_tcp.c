@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(NNG_PLATFORM_POSIX) && defined(NNG_TRANSPORT_IPC)
+#include <sys/un.h>
+#endif
+
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
 #include "core/platform.h"
@@ -26,13 +30,12 @@
 #include "supplemental/scram/scram.h"
 #endif
 
-// TCP transport.   Platform specific TCP operations must be
-// supplied as well.
+// MQTT over byte streams. TCP and Unix domain sockets use the same framing.
 
 typedef struct mqtt_tcptran_pipe mqtt_tcptran_pipe;
 typedef struct mqtt_tcptran_ep   mqtt_tcptran_ep;
 
-// tcp_pipe is one end of a TCP connection.
+// A pipe is one end of an MQTT connection.
 struct mqtt_tcptran_pipe {
 	nni_duration     keepalive;
 	nng_stream *     conn;
@@ -391,8 +394,6 @@ mqtt_tcptran_pipe_nego_cb(void *arg)
 					nng_log_warn("SCRAM process warning", "No auth data property found in AUTH msg");
 					goto mqtt_error;
 				}
-				nng_log_debug("SCRAM process debug","auth:server_first_msg:%.*s",
-					data->p_value.str.length, (char *)data->p_value.str.buf);
 				char *client_final_msg = scram_handle_server_first_msg(
 					ep->scram_ctx, (char *)data->p_value.str.buf, data->p_value.str.length);
 				if (client_final_msg == NULL) {
@@ -401,7 +402,6 @@ mqtt_tcptran_pipe_nego_cb(void *arg)
 					nng_log_warn("SCRAM process warning","Error in handle scram server_first_msg");
 					goto mqtt_error;
 				}
-				nng_log_debug("SCRAM process","auth:client_final_msg:%s", client_final_msg);
 				// TODO 0x19 Re-authenticate
 				// Prepare authmsg with client_final_msg
 				nni_msg *authmsg;
@@ -498,8 +498,6 @@ mqtt_tcptran_pipe_nego_cb(void *arg)
 				data = property_get_value(ep->property, AUTHENTICATION_DATA);
 				if (data && data->p_value.str.buf && ep->scram_ctx) {
 					char *server_final_msg = (char *)data->p_value.str.buf;
-					nng_log_debug("SCRAM process","auth:server_final_msg:%.*s",
-						data->p_value.str.length, server_final_msg);
 					char *result = scram_handle_server_final_msg(
 						ep->scram_ctx, server_final_msg, data->p_value.str.length);
 					if (result == NULL) {
@@ -1194,7 +1192,6 @@ mqtt_tcptran_pipe_start(
 			property_append(prop, prop_auth_method);
 			property_append(prop, prop_auth_data);
 			nni_mqtt_msg_set_connect_property(connmsg, prop);
-			nng_log_debug("SCRAM process","auth:client_first_msg:%s", client_first_msg);
 			//property_free(prop_auth_method);
 			//property_free(prop_auth_data);
 		}
@@ -1339,11 +1336,10 @@ mqtt_tcptran_ep_close(void *arg)
 	nni_mtx_unlock(&ep->mtx);
 }
 
-// This parses off the optional source address that this transport uses.
-// The special handling of this URL format is quite honestly an historical
-// mistake, which we would remove if we could.
+// Build a borrowed stream URL, preserving the original MQTT URL on the
+// endpoint. Only TCP permits a source address before the destination.
 static int
-mqtt_tcptran_url_parse_source(
+mqtt_tcptran_dialer_url(
     nng_url *url, nng_sockaddr *sa, const nng_url *surl)
 {
 	int      af;
@@ -1353,15 +1349,30 @@ mqtt_tcptran_url_parse_source(
 	int      rv;
 	nni_aio *aio;
 
-	// We modify the URL.  This relies on the fact that the underlying
-	// transport does not free this, so we can just use references.
+	*url = *surl;
+	memset(sa, 0, sizeof(*sa));
 
-	url->u_scheme   = surl->u_scheme;
-	url->u_port     = surl->u_port;
-	url->u_hostname = surl->u_hostname;
+#if defined(NNG_PLATFORM_POSIX) && defined(NNG_TRANSPORT_IPC)
+	if (strcmp(surl->u_scheme, "mqtt-uds") == 0) {
+		len = strlen(surl->u_path);
+		if (len == 0 || len >= NNG_MAXADDRLEN ||
+		    len >= sizeof(((struct sockaddr_un *) 0)->sun_path)) {
+			return (NNG_EADDRINVAL);
+		}
+		// Use the raw IPC stream. The SP IPC transport adds its own framing.
+		url->u_scheme = "ipc";
+		return (0);
+	}
+#endif
+
+	if ((*surl->u_path != '\0' && strcmp(surl->u_path, "/") != 0) ||
+	    surl->u_fragment != NULL || surl->u_userinfo != NULL ||
+	    surl->u_query != NULL || *surl->u_hostname == '\0' ||
+	    *surl->u_port == '\0') {
+		return (NNG_EADDRINVAL);
+	}
 
 	if ((semi = strchr(url->u_hostname, ';')) == NULL) {
-		memset(sa, 0, sizeof(*sa));
 		return (0);
 	}
 
@@ -1538,17 +1549,7 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	nni_sock *       sock = nni_dialer_sock(ndialer);
 	nng_url          myurl;
 
-	// Check for invalid URL components. only one dialer is allowed
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL) || (strlen(url->u_hostname) == 0) ||
-	    (strlen(url->u_port) == 0)) {
-		return (NNG_EADDRINVAL);
-	}
-
-	if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) != 0) {
+	if ((rv = mqtt_tcptran_dialer_url(&myurl, &srcsa, url)) != 0) {
 		return (rv);
 	}
 
@@ -1564,8 +1565,7 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	ep->scram_password = NULL;
 #endif
 
-	if ((rv != 0) ||
-	    ((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
+	if (((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
 	        0) ||
 	    ((rv = nng_stream_dialer_alloc_url(&ep->dialer, &myurl)) != 0)) {
 		mqtt_tcptran_ep_fini(ep);
@@ -2132,6 +2132,16 @@ static nni_sp_tran mqtt_tcp6_tran = {
 	.tran_fini     = mqtt_tcptran_fini,
 };
 
+#if defined(NNG_PLATFORM_POSIX) && defined(NNG_TRANSPORT_IPC)
+static nni_sp_tran mqtt_uds_tran = {
+	.tran_scheme = "mqtt-uds",
+	.tran_dialer = &mqtt_tcptran_dialer_ops,
+	.tran_pipe   = &mqtt_tcptran_pipe_ops,
+	.tran_init   = mqtt_tcptran_init,
+	.tran_fini   = mqtt_tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nng_mqtt_tcp_register(void)
@@ -2146,4 +2156,7 @@ nni_mqtt_tcp_register(void)
 	nni_mqtt_tran_register(&mqtt_tcp_tran);
 	nni_mqtt_tran_register(&mqtt_tcp4_tran);
 	nni_mqtt_tran_register(&mqtt_tcp6_tran);
+#if defined(NNG_PLATFORM_POSIX) && defined(NNG_TRANSPORT_IPC)
+	nni_mqtt_tran_register(&mqtt_uds_tran);
+#endif
 }

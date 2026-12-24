@@ -15,6 +15,11 @@
 
 #include <nuts.h>
 
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+#include <nng/mqtt/mqtt_paho.h>
+#include <sys/un.h>
+#endif
+
 #define MQTT_V311_NOT_AUTHORIZED 0x05
 
 typedef struct {
@@ -311,7 +316,9 @@ static void test_tls_rejected_connack(void)
 #endif
 
 
-/* Independent wire peer for successful MQTT exchanges over both transports. */
+/* Independent wire peer for successful MQTT exchanges over raw streams. */
+typedef enum { PEER_TCP, PEER_TLS, PEER_UDS } peer_transport;
+
 typedef struct {
     nng_stream_listener *listener;
     int error;
@@ -393,28 +400,46 @@ static void exchange_peer_run(void *arg)
     }
     nng_aio_free(aio);
 }
-static void successful_exchange(bool tls, bool v5)
+static void successful_exchange(peer_transport transport, bool v5)
 {
     exchange_peer peer = {0};
     nng_socket sock; nng_dialer d; nng_thread *thread;
     nng_tls_config *sc = NULL, *cc = NULL;
     nng_aio *send; nng_msg *m;
-    NUTS_PASS(nng_stream_listener_alloc(&peer.listener, tls ? "tls+tcp://127.0.0.1:0" : "tcp://127.0.0.1:0"));
+    bool tls = transport == PEER_TLS;
+    char ipc_url[NNG_MAXADDRLEN], url[NNG_MAXADDRSTRLEN];
+    const char *listen_url = tls ? "tls+tcp://127.0.0.1:0" : "tcp://127.0.0.1:0";
+    if (transport == PEER_UDS) {
+        nuts_scratch_addr("ipc", sizeof(ipc_url), ipc_url);
+        listen_url = ipc_url;
+    }
+    NUTS_PASS(nng_stream_listener_alloc(&peer.listener, listen_url));
     if (tls) {
         NUTS_PASS(nng_tls_config_alloc(&sc, NNG_TLS_MODE_SERVER));
         NUTS_PASS(nng_tls_config_own_cert(sc, nuts_server_crt, nuts_server_key, NULL));
         NUTS_PASS(nng_stream_listener_set_ptr(peer.listener, NNG_OPT_TLS_CONFIG, sc));
     }
     NUTS_PASS(nng_stream_listener_listen(peer.listener));
-    int port; char url[80];
-    NUTS_PASS(nng_stream_listener_get_int(peer.listener, NNG_OPT_TCP_BOUND_PORT, &port));
-    snprintf(url, sizeof(url), "%s://127.0.0.1:%d", tls ? "tls+mqtt-tcp" : "mqtt-tcp", port);
+    if (transport == PEER_UDS) {
+        snprintf(url, sizeof(url), "mqtt-uds://%s", ipc_url + strlen("ipc://"));
+    } else {
+        int port;
+        NUTS_PASS(nng_stream_listener_get_int(peer.listener, NNG_OPT_TCP_BOUND_PORT, &port));
+        snprintf(url, sizeof(url), "%s://127.0.0.1:%d", tls ? "tls+mqtt-tcp" : "mqtt-tcp", port);
+    }
     NUTS_PASS(nng_thread_create(&thread, exchange_peer_run, &peer));
     NUTS_PASS(v5 ? nng_mqttv5_client_open(&sock) : nng_mqtt_client_open(&sock));
     NUTS_PASS(nng_socket_set_ms(sock, NNG_OPT_RECVTIMEO, 5000));
     NUTS_PASS(nng_socket_set_ms(sock, NNG_OPT_RECONNMINT, 10));
     NUTS_PASS(nng_socket_set_ms(sock, NNG_OPT_RECONNMAXT, 20));
     NUTS_PASS(nng_dialer_create(&d, sock, url));
+    if (transport == PEER_UDS) {
+        char *configured = NULL;
+        NUTS_PASS(nng_dialer_get_string(d, NNG_OPT_URL, &configured));
+        NUTS_ASSERT(configured != NULL);
+        NUTS_MATCH(configured, url);
+        nng_strfree(configured);
+    }
     if (tls) {
         NUTS_PASS(nng_tls_config_alloc(&cc, NNG_TLS_MODE_CLIENT));
         NUTS_PASS(nng_tls_config_ca_chain(cc, nuts_server_crt, NULL));
@@ -468,6 +493,12 @@ static void successful_exchange(bool tls, bool v5)
                 pipe = nng_msg_get_pipe(m); nng_msg_free(m);
             }
         }
+        if (transport == PEER_UDS) {
+            nng_sockaddr addr = {0};
+            NUTS_PASS(nng_pipe_get_addr(pipe, NNG_OPT_REMADDR, &addr));
+            NUTS_TRUE(addr.s_family == NNG_AF_IPC);
+            NUTS_MATCH(addr.s_ipc.sa_path, ipc_url + strlen("ipc://"));
+        }
         if (round == 0) NUTS_PASS(nng_pipe_close(pipe));
     }
     nng_aio_free(send); NUTS_PASS(nng_close(sock));
@@ -478,11 +509,48 @@ static void successful_exchange(bool tls, bool v5)
     if (sc) nng_tls_config_free(sc);
     if (cc) nng_tls_config_free(cc);
 }
-static void test_tcp_success_v4(void) { successful_exchange(false, false); }
-static void test_tcp_success_v5(void) { successful_exchange(false, true); }
+static void test_tcp_success_v4(void) { successful_exchange(PEER_TCP, false); }
+static void test_tcp_success_v5(void) { successful_exchange(PEER_TCP, true); }
 #ifdef NNG_SUPP_TLS
-static void test_tls_success_v4(void) { successful_exchange(true, false); }
-static void test_tls_success_v5(void) { successful_exchange(true, true); }
+static void test_tls_success_v4(void) { successful_exchange(PEER_TLS, false); }
+static void test_tls_success_v5(void) { successful_exchange(PEER_TLS, true); }
+#endif
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+static void test_uds_success_v4(void) { successful_exchange(PEER_UDS, false); }
+static void test_uds_success_v5(void) { successful_exchange(PEER_UDS, true); }
+
+static void test_uds_paho_create(void)
+{
+    MQTTAsync client = NULL;
+    NUTS_PASS(MQTTAsync_create(&client, "mqtt-uds:///tmp/nanomq.sock",
+        "uds-test", MQTTCLIENT_PERSISTENCE_NONE, NULL));
+    NUTS_ASSERT(client != NULL);
+    MQTTAsync_connectOptions options = MQTTAsync_connectOptions_initializer;
+    MQTTAsync_SSLOptions ssl = MQTTAsync_SSLOptions_initializer;
+    options.ssl = &ssl;
+    NUTS_TRUE(MQTTAsync_connect(client, &options) == MQTTASYNC_BAD_MQTT_OPTION);
+    // No callbacks have been installed, so the async client is still NULL.
+    MQTTAsync_destroy(&client);
+    NUTS_NULL(client);
+    MQTTAsync_destroy(&client);
+    NUTS_TRUE(MQTTAsync_create(&client, "mqtt-uds://", "uds-test",
+        MQTTCLIENT_PERSISTENCE_NONE, NULL) == MQTTASYNC_FAILURE);
+    NUTS_NULL(client);
+}
+
+static void test_uds_invalid_path(void)
+{
+    nng_socket sock;
+    nng_dialer dialer;
+    // A pathname filling sun_path leaves no space for the terminator.
+    char url[sizeof("mqtt-uds://") + sizeof(((struct sockaddr_un *)0)->sun_path)] =
+        "mqtt-uds:///";
+    memset(url + strlen(url), 'x', sizeof(url) - sizeof("mqtt-uds:///"));
+    NUTS_PASS(nng_mqtt_client_open(&sock));
+    NUTS_FAIL(nng_dialer_create(&dialer, sock, "mqtt-uds://"), NNG_EADDRINVAL);
+    NUTS_FAIL(nng_dialer_create(&dialer, sock, url), NNG_EADDRINVAL);
+    NUTS_PASS(nng_close(sock));
+}
 #endif
 
 NUTS_TESTS = {
@@ -491,6 +559,12 @@ NUTS_TESTS = {
 #endif
     { "TCP MQTT 3.1.1 subscribe QoS unsubscribe reconnect", test_tcp_success_v4 },
     { "TCP MQTT 5 subscribe QoS unsubscribe reconnect", test_tcp_success_v5 },
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+    { "UDS MQTT 3.1.1 subscribe QoS unsubscribe reconnect", test_uds_success_v4 },
+    { "UDS MQTT 5 subscribe QoS unsubscribe reconnect", test_uds_success_v5 },
+    { "UDS MQTTAsync create", test_uds_paho_create },
+    { "UDS invalid path", test_uds_invalid_path },
+#endif
 #ifdef NNG_SUPP_TLS
     { "TLS MQTT 3.1.1 subscribe QoS unsubscribe reconnect", test_tls_success_v4 },
     { "TLS MQTT 5 subscribe QoS unsubscribe reconnect", test_tls_success_v5 },

@@ -14,6 +14,7 @@
 #include "nng/supplemental/nanolib/file.h"
 
 #define URI_TCP "mqtt-tcp://"
+#define URI_UDS "mqtt-uds://"
 #define URI_WS "ws://"
 #define URI_WSS "wss://"
 #define URI_SSL "tls+mqtt-tcp://"
@@ -514,12 +515,14 @@ MQTTAsync_createWithOptions(MQTTAsync *handle, const char *serverURI,
     const char *clientId, int persistence_type, void *persistence_context,
     MQTTAsync_createOptions *options)
 {
-    int rc = 0;
-	MQTTAsyncs *m = NULL;
-	if (serverURI == NULL || clientId == NULL) {
+	int         rc = MQTTASYNC_SUCCESS;
+	MQTTAsyncs *m;
+	bool        is_uds = false;
+	if (handle == NULL || serverURI == NULL || clientId == NULL) {
 		rc = MQTTASYNC_NULL_PARAMETER;
 		goto exit;
 	}
+	*handle = NULL;
 
 	if (!UTF8_validateString(clientId))
 	{
@@ -537,7 +540,11 @@ MQTTAsync_createWithOptions(MQTTAsync *handle, const char *serverURI,
 		goto exit;
 	}
 
-	if (strstr(serverURI, "://") != NULL) {
+#if defined(NNG_PLATFORM_POSIX) && defined(NNG_TRANSPORT_IPC) && \
+    defined(NNG_TRANSPORT_MQTT_TCP)
+	is_uds = strncmp(URI_UDS, serverURI, strlen(URI_UDS)) == 0;
+#endif
+	if (strstr(serverURI, "://") != NULL && !is_uds) {
 		if (strncmp(URI_TCP, serverURI, strlen(URI_TCP)) != 0
 #ifdef NNG_TLS_OPENSSL
 		    && strncmp(URI_SSL, serverURI, strlen(URI_SSL)) != 0
@@ -559,43 +566,29 @@ MQTTAsync_createWithOptions(MQTTAsync *handle, const char *serverURI,
 		rc = MQTTASYNC_WRONG_MQTT_VERSION;
 		goto exit;
 	}
-	// To enable SCRAM open a MQTTv5 socket
-    // here starts NanoSDK
-
-    if ((m = nni_zalloc(sizeof(MQTTAsyncs))) == NULL)
-	{
-		rc = MQTTASYNC_FAILURE;
-		goto exit;
+	if ((m = nni_zalloc(sizeof(*m))) == NULL) {
+		return MQTTASYNC_FAILURE;
 	}
-    memset(m, '\0', sizeof(MQTTAsyncs));
-    *handle = m;
-    if (options)
-        m->MQTTVersion = options->MQTTVersion;
-    else
-        m->MQTTVersion = MQTTVERSION_3_1_1;
-    m->sock   = (nng_socket *) nng_alloc(sizeof(nng_socket));
-    if (options && options->MQTTVersion >= MQTTVERSION_5) {
-        if ((rc = nng_mqttv5_client_open(m->sock)) != 0) {
-            rc = NNG_ENOMEM;
-		    goto exit;
-        }
-    } else {
-        if ((rc = nng_mqtt_client_open(m->sock)) != 0) {
-            rc = NNG_ENOMEM;
-		    goto exit;
-        }
-    }
-    m->dialer   = (nng_dialer *) nng_alloc(sizeof(nng_dialer));
-    if ((rc = nng_dialer_create(m->dialer, *m->sock, serverURI))) {
+	m->is_uds = is_uds;
+	m->MQTTVersion = options ? options->MQTTVersion : MQTTVERSION_3_1_1;
+	m->sock = nng_alloc(sizeof(nng_socket));
+	if (m->sock == NULL ||
+	    (m->MQTTVersion >= MQTTVERSION_5 ? nng_mqttv5_client_open(m->sock)
+	                                     : nng_mqtt_client_open(m->sock)) != 0) {
+		nng_free(m->sock, sizeof(nng_socket));
+		nng_free(m, sizeof(*m));
+		return MQTTASYNC_FAILURE;
+	}
+	*handle = m;
+	m->dialer = nng_alloc(sizeof(nng_dialer));
+	m->clientId = nni_strdup(clientId);
+	if (m->dialer == NULL || m->clientId == NULL ||
+	    nng_dialer_create(m->dialer, *m->sock, serverURI) != 0) {
 		nng_log_warn("dialer", "Dialer init failed!");
-        rc = MQTTASYNC_FAILURE;
-    } else {
-		nng_log_debug("MQTTAsync_createWithOptions", "dialer created!");
+		MQTTAsync_destroy(handle);
+		return MQTTASYNC_FAILURE;
 	}
-	if (clientId)
-		m->clientId = nni_strdup(clientId);
-	else
-		m->clientId = NULL;
+	nng_log_debug("MQTTAsync_createWithOptions", "dialer created!");
 
 exit:
 	return rc;
@@ -725,6 +718,10 @@ int MQTTAsync_connect(MQTTAsync handle, const MQTTAsync_connectOptions *options)
     int rv = 0;
     int rc = MQTTASYNC_SUCCESS;
 	MQTTAsyncs *m = handle;
+	// Never silently ignore a requested TLS configuration on a plain UDS.
+	if (m->is_uds && options->struct_version != 0 && options->ssl != NULL) {
+		return MQTTASYNC_BAD_MQTT_OPTION;
+	}
     nng_socket *sock = m->sock;
     nng_dialer *dialer = m->dialer;
 #ifdef NNG_SUPP_TLS
@@ -774,13 +771,11 @@ int MQTTAsync_connect(MQTTAsync handle, const MQTTAsync_connectOptions *options)
 	    nng_mqtt_msg_set_connect_user_name(connmsg, options->username);
 	else if (options->scram && options->username) {
 		nng_dialer_set_string(*dialer, NNG_OPT_MQTT_SCRAM_USERNAME, options->username);
-		nng_log_debug("MQTTAsync_connect", "setting SCRAM username as %s", options->username);
 	}
 	if (!options->scram && options->password)
         nng_mqtt_msg_set_connect_password(connmsg, options->password);
 	else if (options->scram && options->password) {
 		nng_dialer_set_string(*dialer, NNG_OPT_MQTT_SCRAM_PASSWORD, options->password);
-		nng_log_debug("MQTTAsync_connect", "setting SCRAM password as %s", options->password);
 	}
 	else if (options->struct_version >= 5 && options->binarypwd.data) {
         char *passwd = nni_zalloc(options->binarypwd.len + 1);
@@ -1363,7 +1358,11 @@ int MQTTAsync_disconnect(MQTTAsync handle, const MQTTAsync_disconnectOptions *op
 
 void MQTTAsync_destroy(MQTTAsync *handle)
 {
+	if (handle == NULL || *handle == NULL) {
+		return;
+	}
 	MQTTAsyncs *m = *handle;
+	*handle = NULL;
     nng_socket *sock = m->sock;
     if (m->shouldBeConnected == 1)
         nng_mqtt_disconnect(m->sock, MQTTREASONCODE_NORMAL_DISCONNECTION, NULL);

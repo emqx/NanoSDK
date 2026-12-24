@@ -14,12 +14,13 @@
 #include <string.h>
 #include <limits.h>
 
-#include <openssl/ssl.h>
-#include <openssl/err.h>
+#include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <openssl/x509v3.h>
-
-#include <errno.h>
 
 #ifdef NNG_TLS_OPENSSL_HAVE_GM_NW
 
@@ -30,11 +31,7 @@
 
 #endif
 
-// Follow the suggestion from Sliepen. https://stackoverflow.com/questions/69079419/how-i-can-read-more-than-16384-bytes-using-openssl-tls
-#define OPEN_BUF_SZ 16000
-
 #define OPEN_GM 1
-//#define OPEN_DEBUG 1
 //#define OPEN_TRACE 1
 
 static int open_tls_errno = 0;
@@ -69,58 +66,18 @@ static int open_tls_errno = 0;
 
 #endif
 
-#ifdef OPEN_DEBUG
-
-static void
-print_hex(char *str, const uint8_t *data, size_t len)
-{
-	if (len == 0)
-		return;
-	fprintf(stderr, " %s (%ld): ", str, len);
-	for (size_t i=0; i<len; ++i) fprintf(stderr, "%x ", data[i]);
-	fprintf(stderr, "\n");
-}
-
-#else
-
-static void
-print_hex(char *str, const uint8_t *data, size_t len)
-{
-	(void) str;
-	(void) data;
-	(void) len;
-}
-
-#endif
-
-#include <openssl/evp.h>
-#include <openssl/x509.h>
-#include <openssl/bio.h>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-
 #include "core/nng_impl.h"
 #include "nng/nng.h"
 #include "nng/supplemental/tls/tls.h"
 #include <nng/supplemental/tls/engine.h>
 
 struct nng_tls_engine_conn {
-	void    *tls; // parent conn
-	SSL     *ssl;
-	BIO     *rbio; /* SSL reads from, we write to. */
-	BIO     *wbio; /* SSL writes to, we read from. */
-	// 2 * OPEN_BUF_SZ should be enough to put encrypted data
-	char     rbuf[2 * OPEN_BUF_SZ];
-	char     wbuf[2 * OPEN_BUF_SZ];
-	char    *wnext;
-	int      wnsz;
-	int      wntcpsz;
-	int      running;
-	int      ok;
+	SSL *ssl;
 };
 
 struct nng_tls_engine_config {
 	SSL_CTX     *ctx;
+	BIO_METHOD  *stream_method;
 	nng_tls_mode mode;
 	char        *pass;
 	char        *server_name;
@@ -131,403 +88,161 @@ struct nng_tls_engine_config {
 #endif
 };
 
-static int open_conn_handshake(nng_tls_engine_conn *ec);
-
 /************************* SSL Connection ***********************/
 
-static void
-open_conn_fini(nng_tls_engine_conn *ec)
+// Drive the NNG stream directly from OpenSSL. A partial TLS record can span
+// several reads. Only mark the BIO for retry once NNG actually needs I/O.
+// OpenSSL retains partially written records, including handshake messages.
+static int open_stream_type;
+
+static int
+open_stream_read(BIO *bio, char *buf, int len)
 {
-	trace("start");
-	SSL_free(ec->ssl);
-	trace("end");
+	size_t n;
+	int    rv;
+
+	BIO_clear_retry_flags(bio);
+	if (len <= 0) {
+		return (0);
+	}
+	n  = (size_t) len;
+	rv = nng_tls_engine_recv(BIO_get_data(bio), (uint8_t *) buf, &n);
+	if (rv == 0) {
+		return ((int) n);
+	}
+	if (rv == NNG_EAGAIN) {
+		BIO_set_retry_read(bio);
+	}
+	return (-1);
 }
 
 static int
-open_net_read(void *ctx, char *buf, int len) {
-	trace("start");
-	size_t sz = len;
+open_stream_write(BIO *bio, const char *buf, int len)
+{
+	size_t n;
 	int    rv;
 
-	rv = nng_tls_engine_recv(ctx, (uint8_t *) buf, &sz);
-	if (rv == 0)
-		nng_log_debug("NNG-TLS-NET-RD", "Read From TCP %ld/%d rv%d", sz, len, rv);
-	else
-		nng_log_info("NNG-TLS-NET-RD", "Read From TCP %ld/%d rv%d", sz, len, rv);
-	trace("end");
-	switch (rv) {
-	case 0:
-		return ((int) sz);
-	case NNG_EAGAIN:
-		nng_log_debug("NNG-TLS-NET-RD", "NNG_EAGAIN");
-		return 0 - (SSL_ERROR_WANT_READ);
-		// return (WOLFSSL_CBIO_ERR_WANT_READ);
-	case NNG_ECLOSED:
-		nng_log_debug("NNG-TLS-NET-RD", "NNG_ECLOSED");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_CONN_CLOSE);
-	case NNG_ECONNSHUT:
-		nng_log_debug("NNG-TLS-NET-RD", "NNG_ECONNSHUT");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_CONN_RST);
-	default:
-		nng_log_debug("NNG-TLS-NET-RD", "UNKNOWN ERROR");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_GENERAL);
+	BIO_clear_retry_flags(bio);
+	if (len <= 0) {
+		return (0);
 	}
+	n  = (size_t) len;
+	rv = nng_tls_engine_send(BIO_get_data(bio), (const uint8_t *) buf, &n);
+	if (rv == 0) {
+		return ((int) n);
+	}
+	if (rv == NNG_EAGAIN) {
+		BIO_set_retry_write(bio);
+	}
+	return (-1);
 }
 
-static int
-open_net_write(void *ctx, const char *buf, int len) {
-	trace("start %d", len);
-	size_t sz = len;
-	int    rv;
-
-	rv = nng_tls_engine_send(ctx, (const uint8_t *) buf, &sz);
-	nng_log_debug("NNG-TLS-NET-WR", "Sent To TCP %ld/%d rv%d", sz, len, rv);
-	if (rv != 0)
-		nng_log_info("NNG-TLS-NET-WR", "Sent To TCP %ld/%d rv%d", sz, len, rv);
-	trace("end");
-	switch (rv) {
-	case 0:
-		return ((int) sz);
-
-	case NNG_EAGAIN:
-		nng_log_debug("NNG-TLS-NET-WR", "NNG_EAGAIN");
-		return 0 - (SSL_ERROR_WANT_WRITE);
-		// return (WOLFSSL_CBIO_ERR_WANT_WRITE);
-	case NNG_ECLOSED:
-		nng_log_debug("NNG-TLS-NET-WR", "NNG_ECLOSED");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_CONN_CLOSE);
-	case NNG_ECONNSHUT:
-		nng_log_debug("NNG-TLS-NET-WR", "NNG_ECONNSHUT");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_CONN_RST);
-	default:
-		nng_log_debug("NNG-TLS-NET-WR", "UNKNOWN ERROR");
-		return 0 - (SSL_ERROR_WANT_CONNECT);
-		// return (WOLFSSL_CBIO_ERR_GENERAL);
-	}
+static long
+open_stream_ctrl(BIO *bio, int cmd, long num, void *ptr)
+{
+	NNI_ARG_UNUSED(bio);
+	NNI_ARG_UNUSED(num);
+	NNI_ARG_UNUSED(ptr);
+	// The BIO has no buffer of its own.
+	return (cmd == BIO_CTRL_FLUSH ? 1 : 0);
 }
 
 static int
 open_conn_init(nng_tls_engine_conn *ec, void *tls, nng_tls_engine_config *cfg)
 {
-	trace("start");
-	ec->running = 0;
-	ec->ok = 0;
-	ec->tls = tls;
+	BIO *bio;
+
 	if ((ec->ssl = SSL_new(cfg->ctx)) == NULL) {
-		nng_log_err("NNG-TLS-CONN-INIT", "error in new SSL connection");
-		return (NNG_ENOMEM); // most likely
+		return (NNG_ENOMEM);
 	}
-
-	switch (cfg->mode) {
-	case NNG_TLS_MODE_SERVER:
-		nng_log_info("NNG-TLS-CONN-INIT", "SSL Server Mode");
-		break;
-	case NNG_TLS_MODE_CLIENT:
-		nng_log_info("NNG-TLS-CONN-INIT", "SSL Client Mode");
-		break;
-	case NNG_TLS_MODE_CLIENT_GM_NW:
-		nng_log_info("NNG-TLS-CONN-INIT", "SSL Client GM NW Mode");
-		break;
-	default:
-		nng_log_err("NNG-TLS-CONN-INIT", "Unknown TLS MODE");
-		return NNG_EINVAL;
+	if ((bio = BIO_new(cfg->stream_method)) == NULL) {
+		SSL_free(ec->ssl);
+		ec->ssl = NULL;
+		return (NNG_ENOMEM);
 	}
+	BIO_set_data(bio, tls);
+	BIO_set_init(bio, 1);
+	SSL_set_bio(ec->ssl, bio, bio); // SSL owns the shared BIO.
+	SSL_set_mode(ec->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_AUTO_RETRY);
 
-	ec->rbio = BIO_new(BIO_s_mem());
-	ec->wbio = BIO_new(BIO_s_mem());
-	if (!ec->rbio || !ec->wbio) {
-		nng_log_err("NNG-TLS-CONN-INIT", "error in new BIO for connection");
-		return (NNG_ENOMEM); // most likely
-	}
-	SSL_set_bio(ec->ssl, ec->rbio, ec->wbio);
-
-	if (cfg->mode == NNG_TLS_MODE_SERVER)
+	if (cfg->mode == NNG_TLS_MODE_SERVER) {
 		SSL_set_accept_state(ec->ssl);
-	else
+	} else {
 		SSL_set_connect_state(ec->ssl);
-
-	ec->wnext = NULL;
-
+	}
 	if (cfg->server_name != NULL) {
 		SSL_set_tlsext_host_name(ec->ssl, cfg->server_name);
 	}
-	trace("end");
-
 	return (0);
 }
 
 static void
 open_conn_close(nng_tls_engine_conn *ec)
 {
-	nng_log_warn("NNG-TLS-CONN-HANDSHAKE",
-				"openssl conn closed");
-	trace("start");
-	if (ec->wnext) {
-		nng_free(ec->wnext, 0);
-		ec->wnext = NULL;
+	if (ec->ssl != NULL) {
+		(void) SSL_shutdown(ec->ssl);
 	}
-	SSL_shutdown(ec->ssl);
-	trace("end");
+}
+
+static void
+open_conn_fini(nng_tls_engine_conn *ec)
+{
+	SSL_free(ec->ssl);
+}
+
+static int
+open_conn_error(nng_tls_engine_conn *ec, int rv)
+{
+	int err = SSL_get_error(ec->ssl, rv);
+
+	switch (err) {
+	case SSL_ERROR_WANT_READ:
+	case SSL_ERROR_WANT_WRITE:
+		return (NNG_EAGAIN);
+	case SSL_ERROR_ZERO_RETURN:
+		return (NNG_ECLOSED);
+	default:
+		open_tls_errno = err;
+		nng_log_err("NNG-TLS-CONN", "OpenSSL error %d", err);
+		return (NNG_ECRYPTO);
+	}
 }
 
 static int
 open_conn_handshake(nng_tls_engine_conn *ec)
 {
 	int rv;
-	if (ec->ok == 1)
-		return 0;
+
+	ERR_clear_error();
 	rv = SSL_do_handshake(ec->ssl);
-	if (rv != 0) {
-		rv = SSL_get_error(ec->ssl, rv);
-		if (rv != 0) {
-			open_tls_errno = rv;
-			nng_log_warn("NNG-TLS-CONN-HANDSHAKE",
-				"openssl handshake still in process rv%d", rv);
-			ERR_print_errors_fp(stderr);
-		}
-	}
-	if (rv == SSL_ERROR_WANT_READ || rv == SSL_ERROR_WANT_WRITE) {
-		int ensz, sz;
-		while ((ensz = open_net_read(ec->tls, ec->wbuf, OPEN_BUF_SZ)) > 0) {
-			sz = BIO_write(ec->rbio, ec->wbuf, ensz);
-			nng_log_debug("NNG-TLS-CONN-HANDSHAKE", "BIO write sz%d/%d", sz, ensz);
-			if (sz < 0) {
-				nng_log_debug("NNG-TLS-CONN-HANDSHAKE",
-					"bio write failed %d", sz);
-				if (!BIO_should_retry(ec->rbio)) {
-					nng_log_warn("NNG-TLS-CONN-HANDSHAKE",
-						"openssl BIO write failed rv%d", ensz);
-					return NNG_ECRYPTO;
-				}
-				continue;
-			}
-			SSL_do_handshake(ec->ssl);
-			if (SSL_is_init_finished(ec->ssl)) {
-				goto finished;
-			}
-		}
-
-		while ((ensz = BIO_read(ec->wbio, ec->rbuf, OPEN_BUF_SZ)) > 0) {
-			nng_log_debug("NNG-TLS-CONN-HANDSHAKE", "BIO read rv%d", ensz);
-			if (ensz < 0) {
-				if (!BIO_should_retry(ec->wbio)) {
-					nng_log_warn("NNG-TLS-CONN-HANDSHAKE",
-						"openssl BIO read failed rv%d", ensz);
-					return NNG_ECRYPTO;
-				}
-				continue;
-			}
-			sz = open_net_write(ec->tls, ec->rbuf, ensz);
-			nng_log_debug("NNG-TLS-CONN-HANDSHAKE", "tcp write want%d real%d", ensz, sz);
-			if (sz == 0 - SSL_ERROR_WANT_READ || sz == 0 - SSL_ERROR_WANT_WRITE)
-				return (NNG_EAGAIN);
-			else if (sz < 0)
-				return (NNG_ECLOSED);
-			SSL_do_handshake(ec->ssl);
-			if (SSL_is_init_finished(ec->ssl)) {
-				goto finished;
-			}
-		}
-
-		return NNG_EAGAIN;
-	}
-	if (rv == SSL_ERROR_NONE) {
-finished:
-		nng_log_warn("NNG-TLS-CONN-HANDSHAKE",
-				"openssl do handshake successfully");
-		ec->ok = 1;
-		return 0;
-	}
-	return NNG_ECRYPTO;
+	return (rv == 1 ? 0 : open_conn_error(ec, rv));
 }
 
 static int
 open_conn_recv(nng_tls_engine_conn *ec, uint8_t *buf, size_t *szp)
 {
-	trace("start");
+	int len = *szp > INT_MAX ? INT_MAX : (int) *szp;
 	int rv;
-	int ensz = OPEN_BUF_SZ;
 
-	rv = open_net_read(ec->tls, ec->wbuf, ensz);
-	if (rv == 0 - SSL_ERROR_WANT_READ || rv == 0 - SSL_ERROR_WANT_WRITE) {
-		rv = NNG_EAGAIN;
-		goto readopenssl;
+	ERR_clear_error();
+	if ((rv = SSL_read(ec->ssl, buf, len)) <= 0) {
+		return (open_conn_error(ec, rv));
 	}
-	else if (rv < 0) {
-		nng_log_info("NNG-TLS-CONN-RECV", "read err rv %d", rv);
-		return (NNG_ECLOSED);
-	}
-
-	int written = 0;
-	while ((ensz = BIO_write(ec->rbio, ec->wbuf + written, rv - written)) > 0) {
-		written += ensz;
-		if (written == rv)
-			break;
-	}
-	nng_log_debug("NNG-TLS-CONN-RECV",
-		"recv %d from tcp and written %d to BIO", rv, written);
-	if (ensz < 0) {
-		nng_log_debug("NNG-TLS-CONN-RECV", "bio write result %d", ensz);
-		if (!BIO_should_retry(ec->rbio)) {
-			nng_log_warn("NNG-TLS-CONN-RECV",
-				"[%d]openssl BIO write failed rv%d", ensz);
-			return (NNG_ECRYPTO);
-		}
-	}
-
-readopenssl:
-	if ((rv = SSL_read(ec->ssl, buf, (int) *szp)) < 0) {
-		int tmprv = rv;
-		rv = SSL_get_error(ec->ssl, rv);
-		// TODO return codes according openssl documents
-		if (rv != SSL_ERROR_WANT_READ) {
-			open_tls_errno = rv;
-			nng_log_err("NNG-TLS-CONN-RECV",
-				"openssl read failed rv %d -> %d", tmprv, rv);
-			char errstr[1024];
-			ERR_error_string(ERR_get_error(), errstr);
-			nng_log_err("NNG-TLS-CONN-RECV", "SD says: %s", errstr);
-			nng_log_err("NNG-TLS-CONN-RECV", "%d", errno);
-			return (NNG_ECRYPTO);
-		}
-		*szp = 0;
-	} else {
-		*szp = (size_t) rv;
-	}
-	print_hex("recv buffer:", (const uint8_t *)buf, *szp);
-	if (*szp == 0) {
-		trace("end eagain");
-		return NNG_EAGAIN;
-	}
-
-	trace("end");
+	*szp = (size_t) rv;
 	return (0);
 }
 
 static int
 open_conn_send(nng_tls_engine_conn *ec, const uint8_t *buf, size_t *szp)
 {
+	int len = *szp > INT_MAX ? INT_MAX : (int) *szp;
 	int rv;
-	int sz = *szp;
-	int batchsz = OPEN_BUF_SZ;
-	int written2ssl = 0;
-	int written2tcp = 0;
-	trace("start");
 
-	if (ec->wnext) {
-		nng_log_debug("NNG-TLS-CONN-SEND",
-			"write last remaining payload first %d", ec->wnsz);
-		char *wnext = ec->wnext;
-		rv = open_net_write(ec->tls, wnext, ec->wnsz);
-		if (rv > 0) {
-			ec->wnext = NULL;
-			if (rv != ec->wnsz) {
-				int dm = ec->wnsz - rv;
-				ec->wnext = nng_alloc(sizeof(char) * dm);
-				memcpy(ec->wnext, wnext + rv, dm);
-				ec->wnsz = dm;
-				nng_log_debug("NNG-TLS-CONN-SEND",
-					"written%d remain%d bytes to put to kernel", rv, dm);
-				nng_free(wnext, 0);
-				return NNG_EAGAIN;
-			}
-			nng_free(wnext, 0);
-			written2tcp = ec->wntcpsz;
-			nng_log_debug("NNG-TLS-CONN-SEND", "writing done%d written2tcp%d", ec->wnsz, written2tcp);
-			goto end;
-		} else if (rv == 0 - SSL_ERROR_WANT_READ || rv == 0 - SSL_ERROR_WANT_WRITE) {
-			trace("end3");
-			return (NNG_EAGAIN);
-		} else {
-			nng_log_info("NNG-TLS-CONN-SEND", "write err rv %d", rv);
-			return (NNG_ECLOSED);
-		}
+	ERR_clear_error();
+	if ((rv = SSL_write(ec->ssl, buf, len)) <= 0) {
+		return (open_conn_error(ec, rv));
 	}
-
-	print_hex("send buffer:", buf, sz);
-
-	while (written2tcp < sz) {
-		nng_log_debug("NNG-TLS-CONN-SEND",
-			"written2tcp %d sz %d", written2tcp, sz);
-		int remain = sz - written2tcp;
-		batchsz = OPEN_BUF_SZ > remain ? remain : OPEN_BUF_SZ;
-
-		if ((rv = SSL_write(ec->ssl, buf + written2tcp, batchsz)) <= 0) {
-			// TODO return codes according openssl documents
-			rv = SSL_get_error(ec->ssl, rv);
-			if (rv != SSL_ERROR_WANT_READ && rv != SSL_ERROR_WANT_WRITE) {
-				open_tls_errno = rv;
-				nng_log_err("NNG-TLS-CONN-SEND", "error in ssl write%d", rv);
-				return (NNG_ECRYPTO);
-			}
-			rv = 0;
-		}
-		// Update the actual length written to ssl
-		written2ssl = rv;
-
-		// We would better to read all bufs first then send.
-		int ensz;
-		int read2buf = 0;
-		while ((ensz = BIO_read(ec->wbio, ec->rbuf + read2buf, OPEN_BUF_SZ)) > 0) {
-			nng_log_debug("NNG-TLS-CONN-SEND", "BIO read ensz%d", ensz);
-			read2buf += ensz;
-			if (read2buf > 2 * OPEN_BUF_SZ) {
-				nng_log_err("NNG-TLS-CONN-SEND",
-					"BIO read buf over that 2*OPEN_BUF_SZ %d", read2buf);
-				return NNG_EINTERNAL;
-			}
-		}
-		if (ensz < 0) {
-			//trace("ensz%d", ensz);
-			if (!BIO_should_retry(ec->wbio)) {
-				nng_log_err("NNG-TLS-CONN-SEND",
-					"BIO read failed rv%d", ensz);
-				return (NNG_ECRYPTO);
-			}
-		}
-
-		rv = open_net_write(ec->tls, ec->rbuf, read2buf);
-		if (rv > 0) {
-			if (rv != read2buf) {
-				int dm = read2buf - rv;
-				ec->wnext = nng_alloc(sizeof(char) * dm);
-				memcpy(ec->wnext, ec->rbuf + rv, dm);
-				ec->wnsz = dm;
-				nng_log_debug("NNG-TLS-CONN-SEND",
-					"tcp%d ssl%d written%d remain%dbytes to put to kernel",
-					written2tcp, read2buf, rv, dm);
-				// written2tcp += written2ssl; // This may make wnext send after a long time
-				// So updated way is as following.
-				// Part of block of data sent failed. The return value size will not
-				// contains the length of this block. So Upper layer will send again.
-				// So the `wnext` will be sent next immediately.
-				ec->wntcpsz = written2ssl;
-				goto end;
-			}
-			written2tcp += written2ssl;
-			// A special case before handshake finished
-			if (written2tcp == 0) {
-				goto end;
-			}
-		} else if (rv == 0 - SSL_ERROR_WANT_READ || rv == 0 - SSL_ERROR_WANT_WRITE) {
-			trace("end2 read2buf%d written2tcp%d", read2buf, written2tcp);
-			if (written2tcp == 0)
-				return NNG_EAGAIN;
-			*szp = (size_t) written2tcp;
-			return 0;
-		} else
-			return (NNG_ECLOSED);
-	}
-end:
-	trace("end written2tcp%d", written2tcp);
-	if (written2tcp == 0)
-		return NNG_EAGAIN;
-	*szp = (size_t) written2tcp;
+	*szp = (size_t) rv;
 	return (0);
 }
 
@@ -546,6 +261,7 @@ open_config_fini(nng_tls_engine_config *cfg)
 {
 	trace("start cfg %p ctx %p", cfg, cfg->ctx);
 	SSL_CTX_free(cfg->ctx);
+	BIO_meth_free(cfg->stream_method);
 	if (cfg->server_name != NULL) {
 		nng_strfree(cfg->server_name);
 	}
@@ -558,7 +274,6 @@ open_config_fini(nng_tls_engine_config *cfg)
 static int
 open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 {
-	int               rv;
 	int               auth_mode;
 	int               nng_auth;
 	const SSL_METHOD *method;
@@ -595,6 +310,7 @@ open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 	// Set max/min version TODO
 
 #ifdef NNG_TLS_OPENSSL_HAVE_GM_NW
+	int rv;
 	nng_log_info("NNG-TLS-CFG-INIT", "pkiLibraryInit start");
 	pkiLibraryInit();
 	ENGINE *en = ENGINE_by_id("easysec");
@@ -640,8 +356,19 @@ if (mode == NNG_TLS_MODE_CLIENT_GM_NW) {
 #endif // NNG_TLS_OPENSSL_HAVE_GM_NW
 
 	SSL_CTX_set_verify(cfg->ctx, auth_mode, NULL);
-	//SSL_CTX_set_mode(cfg->ctx, SSL_MODE_AUTO_RETRY);
-	//SSL_CTX_set_options(cfg->ctx, SSL_OP_ALL|SSL_OP_NO_SSLv2|SSL_OP_NO_SSLv3);
+	// Connections retain the configuration through asynchronous teardown,
+	// so the method outlives every SSL object that refers to it.
+	cfg->stream_method = BIO_meth_new(open_stream_type, "NanoSDK stream");
+	if (cfg->stream_method == NULL) {
+		SSL_CTX_free(cfg->ctx);
+		return (NNG_ENOMEM);
+	}
+	if (!BIO_meth_set_read(cfg->stream_method, open_stream_read) ||
+	    !BIO_meth_set_write(cfg->stream_method, open_stream_write) ||
+	    !BIO_meth_set_ctrl(cfg->stream_method, open_stream_ctrl)) {
+		open_config_fini(cfg);
+		return (NNG_EINTERNAL);
+	}
 
 	trace("start end %p ctx %p", cfg, cfg->ctx);
 	cfg->auth_mode = nng_auth;
@@ -1288,6 +1015,14 @@ nng_tls_engine_init_open(void)
 		// Best guess...
 		EVP_cleanup();
 		return (NNG_EINTERNAL);
+	}
+	// BIO type indices are process-wide and cannot be released by nng_fini().
+	if (open_stream_type == 0) {
+		int index = BIO_get_new_index();
+		if (index < 0) {
+			return (NNG_EINTERNAL);
+		}
+		open_stream_type = BIO_TYPE_SOURCE_SINK | index;
 	}
 	return (nng_tls_engine_register(&open_engine));
 }

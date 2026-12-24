@@ -16,7 +16,14 @@ if (NNG_TLS_ENGINE STREQUAL "open")
         set(NNG_TLS_NW_LIBRARY_DIR "${_nw_libdir}" CACHE PATH
             "Nanwang TLS library directory for the target architecture")
         nng_include_directories("${NNG_TLS_NW_ROOT}/include")
-        foreach (_lib cn_x509_common cn_x509_crypto cn_x509_engine cn_x509_proxy ssl crypto)
+        # The vendor proxy's RUNPATH points at its original build machine.
+        # Keep its dependencies directly reachable via our own RUNPATH.
+        nng_link_libraries_public(
+            "-Wl,--push-state,--no-as-needed"
+            "${NNG_TLS_NW_LIBRARY_DIR}/libcn_x509_common.so"
+            "${NNG_TLS_NW_LIBRARY_DIR}/libcn_x509_crypto.so"
+            "-Wl,--pop-state")
+        foreach (_lib cn_x509_engine cn_x509_proxy ssl crypto)
             nng_link_libraries_public("${NNG_TLS_NW_LIBRARY_DIR}/lib${_lib}.so")
         endforeach ()
         nng_defines(NNG_TLS_OPENSSL_HAVE_GM_NW)

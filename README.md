@@ -59,6 +59,25 @@ The NanoSDK C client comprises four variant libraries, shared or static:
  * nng/demo/mqttv5- simple mqttv5 client with async API
  * nng/demo/quic- simple MQTT over QUIC demo (Attention: MsQUIC needs to be installed)
 
+## MQTT connection URLs
+
+Pass the broker URL to `nng_dialer_create` or `MQTTAsync_create`. MQTT 3.1.1
+and MQTT 5 clients use the same URL formats.
+
+| Transport | Example URL | Build requirements |
+| --- | --- | --- |
+| TCP | `mqtt-tcp://127.0.0.1:1883` | MQTT TCP (default) |
+| TLS over TCP | `tls+mqtt-tcp://broker.example.com:8883` | Enable `NNG_ENABLE_TLS` and configure TLS on the client |
+| Unix domain socket | `mqtt-uds:///tmp/nanomq/mqtt.sock` | POSIX with `NNG_TRANSPORT_MQTT_TCP` and `NNG_TRANSPORT_IPC` (both on by default) |
+
+For a local NanoMQ broker with `listeners.uds.uds_url` set to
+`/tmp/nanomq/mqtt.sock`, use the Unix domain socket URL above. The client
+passes the path after `mqtt-uds://` literally to the OS. Prefer an absolute
+path accessible to both processes. This connection carries plain MQTT and
+does not fall back to TCP. With the Paho-compatible API, leave
+`MQTTAsync_connectOptions.ssl` unset for UDS. See the
+[command-line examples](demo/mqtt_full/README.md).
+
 ## API Documentation
 
 The API documentation is provided in Asciidoc format in the
