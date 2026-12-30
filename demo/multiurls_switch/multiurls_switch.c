@@ -97,13 +97,20 @@ client_connect(const char **urls, int len)
 {
 	int        rv;
 
+	// broker.emqx.io gives each username its own topic space. Use this
+	// username in every client that should exchange messages with this one.
+	char username[32];
+	snprintf(username, sizeof(username), "emqx-%08x%08x",
+	    (unsigned) nng_random(), (unsigned) nng_random());
+	printf("Username: %s\n", username);
+
 	// create a CONNECT message
 	nng_msg *connmsg;
 	nng_mqtt_msg_alloc(&connmsg, 0);
 	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
 	nng_mqtt_msg_set_connect_proto_version(connmsg, 4);
 	nng_mqtt_msg_set_connect_keep_alive(connmsg, 60);
-	nng_mqtt_msg_set_connect_user_name(connmsg, "nng_mqtt_client");
+	nng_mqtt_msg_set_connect_user_name(connmsg, username);
 	nng_mqtt_msg_set_connect_password(connmsg, "secrets");
 	nng_mqtt_msg_set_connect_will_msg(
 	    connmsg, (uint8_t *) "bye-bye", strlen("bye-bye"));
