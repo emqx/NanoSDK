@@ -21,6 +21,7 @@ static int  init_dialer_tls(nng_dialer d, const char *cacert, const char *cert,
 #endif
 
 static size_t nwork = 32;
+static char   username[32];
 
 struct work {
 	enum { INIT, RECV, WAIT, SEND } state;
@@ -267,6 +268,7 @@ client(const char *url, uint8_t proto_ver)
 	nng_mqtt_msg_set_connect_proto_version(
 	    msg, proto_ver);
 	nng_mqtt_msg_set_connect_clean_session(msg, true);
+	nng_mqtt_msg_set_connect_user_name(msg, username);
 
 	nng_mqtt_set_connect_cb(sock, connect_cb, &sock);
 	nng_mqtt_set_disconnect_cb(sock, disconnect_cb, NULL);
@@ -430,7 +432,7 @@ tls_client(const char *url, uint8_t proto_ver, const char *ca,
 	nng_mqtt_msg_set_connect_keep_alive(msg, 60);
 	nng_mqtt_msg_set_connect_clean_session(msg, true);
 	nng_mqtt_msg_set_connect_proto_version(msg, proto_ver);
-	nng_mqtt_msg_set_connect_user_name(msg, "emqx");
+	nng_mqtt_msg_set_connect_user_name(msg, username);
 	nng_mqtt_msg_set_connect_password(msg, "emqx123");
 
 	nng_mqtt_set_connect_cb(sock, connect_cb, &sock);
@@ -561,6 +563,12 @@ main(int argc, char **argv)
 		url = "mqtt-tcp://broker.emqx.io:1883";
 		printf("set default url: '%s'\n", url);
 	}
+
+	// broker.emqx.io gives each username its own topic space. Use this
+	// username in every client that should exchange messages with this one.
+	snprintf(username, sizeof(username), "emqx-%08x%08x",
+	    (unsigned) nng_random(), (unsigned) nng_random());
+	printf("Username: %s\n", username);
 
 	if (enable_ssl) {
 #ifdef NNG_SUPP_TLS

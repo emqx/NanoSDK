@@ -678,6 +678,13 @@ main(const int argc, const char **argv)
 	MQTTAsync_disconnectOptions disc_opts = MQTTAsync_disconnectOptions_initializer;
 	MQTTAsync_responseOptions pub_opts = MQTTAsync_responseOptions_initializer;
 
+	// broker.emqx.io gives each username its own topic space. Use this
+	// username in every client that should exchange messages with this one.
+	char username[32];
+	snprintf(username, sizeof(username), "emqx-%08x%08x",
+	    (unsigned) nng_random(), (unsigned) nng_random());
+	printf("Username: %s\n", username);
+
 	rc = MQTTAsync_createWithOptions(&client, ADDRESS, CLIENTID, MQTTCLIENT_PERSISTENCE_NONE, NULL, &create_opts);
 	if (rc != MQTTASYNC_SUCCESS)
 	{
@@ -708,7 +715,7 @@ main(const int argc, const char **argv)
 	// conn_opts.MQTTVersion       = MQTTVERSION_3_1_1;
 	conn_opts.onSuccess         = onConnect;
 	conn_opts.onFailure         = onConnectFailure;
-	conn_opts.username          = "admin";
+	conn_opts.username          = username;
 	conn_opts.password          = "public";
 	conn_opts.context           = NULL;
 	// 增加重连机制
